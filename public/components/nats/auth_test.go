@@ -121,3 +121,70 @@ func TestNatsAuthNonceSignature(t *testing.T) {
 		}
 	}
 }
+
+func TestNatsAuthNkeyErrors(t *testing.T) {
+	dir := t.TempDir()
+	writeSeed := func(name string, prefix nkeys.PrefixByte, alg nkeys.Alg) string {
+		kp, err := nkeys.CreatePairWithAlg(prefix, alg)
+		require.NoError(t, err)
+		seed, err := kp.Seed()
+		require.NoError(t, err)
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, seed, 0o600))
+		return path
+	}
+	accountSeed := writeSeed("account.nk", nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	removedSeed := writeSeed("removed.nk", nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+
+	tests := []struct {
+		name       string
+		conf       authConfig
+		beforeSign func()
+		optionErr  string
+		signErr    string
+	}{
+		{
+			name:      "nkey_file does not exist",
+			conf:      authConfig{NKeyFile: filepath.Join(dir, "missing.nk")},
+			optionErr: "nats: open ",
+		},
+		{
+			name:      "nkey_file is not a user seed",
+			conf:      authConfig{NKeyFile: accountSeed},
+			optionErr: "nats: Not a valid nkey user seed",
+		},
+		{
+			name:       "nkey_file removed before signing",
+			conf:       authConfig{NKeyFile: removedSeed},
+			beforeSign: func() { require.NoError(t, os.Remove(removedSeed)) },
+			signErr:    "unable to extract key pair from file",
+		},
+		{
+			name:    "user_nkey_seed is invalid",
+			conf:    authConfig{UserJWT: "header.payload.signature", UserNkeySeed: "SUNOTASEED"},
+			signErr: "unable to extract key pair from seed",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			options := &nats.Options{}
+			var optErr error
+			for _, fn := range authConfToOptions(tt.conf, nil) {
+				if err := fn(options); err != nil {
+					optErr = err
+				}
+			}
+			if tt.optionErr != "" {
+				assert.ErrorContains(t, optErr, tt.optionErr)
+				return
+			}
+			require.NoError(t, optErr)
+
+			if tt.beforeSign != nil {
+				tt.beforeSign()
+			}
+			_, err := options.SignatureCB([]byte("that's noncense"))
+			assert.ErrorContains(t, err, tt.signErr)
+		})
+	}
+}
