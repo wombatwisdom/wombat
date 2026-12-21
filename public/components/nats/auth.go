@@ -83,7 +83,7 @@ type authConfig struct {
 func authConfToOptions(auth authConfig, fs *service.FS) []nats.Option {
 	var opts []nats.Option
 	if auth.NKeyFile != "" {
-		if opt, err := nats.NkeyOptionFromSeed(auth.NKeyFile); err != nil {
+		if opt, err := nkeyOptionFromSeed(auth.NKeyFile); err != nil {
 			opts = append(opts, func(*nats.Options) error { return err })
 		} else {
 			opts = append(opts, opt)
@@ -103,7 +103,7 @@ func authConfToOptions(auth authConfig, fs *service.FS) []nats.Option {
 	}
 
 	if auth.UserJWT != "" && auth.UserNkeySeed != "" {
-		opts = append(opts, nats.UserJWTAndSeed(
+		opts = append(opts, userJWTAndSeed(
 			auth.UserJWT, auth.UserNkeySeed,
 		))
 	}
@@ -168,9 +168,72 @@ func sigHandler(filename string, fs *service.FS) nats.SignatureHandler {
 		}
 		defer kp.Wipe()
 
-		sig, _ := kp.Sign(nonce)
-		return sig, nil
+		return signNonce(kp, nonce)
 	}
+}
+
+// signNonce signs the nonce sent by the NATS server on connect. Since
+// nats-server 2.15, post-quantum (ML-DSA) keys must sign it under the client
+// auth context; classical Ed25519 keys sign it exactly as before.
+func signNonce(kp nkeys.KeyPair, nonce []byte) ([]byte, error) {
+	if kp.Algorithm().IsPostQuantum() {
+		return kp.SignWithContext(nonce, nkeys.ContextClientAuthNonceV1)
+	}
+	return kp.Sign(nonce)
+}
+
+// nkeyOptionFromSeed is nats.NkeyOptionFromSeed, but signs with signNonce so
+// that post-quantum NKey seeds are supported.
+func nkeyOptionFromSeed(seedFile string) (nats.Option, error) {
+	kp, err := nkeyPairFromSeedFile(seedFile)
+	if err != nil {
+		return nil, err
+	}
+	defer kp.Wipe()
+
+	pub, err := kp.PublicKey()
+	if err != nil {
+		return nil, err
+	}
+	if !nkeys.IsValidPublicUserKey(pub) {
+		return nil, errors.New("nats: Not a valid nkey user seed")
+	}
+	return nats.Nkey(pub, func(nonce []byte) ([]byte, error) {
+		kp, err := nkeyPairFromSeedFile(seedFile)
+		if err != nil {
+			return nil, fmt.Errorf("unable to extract key pair from file %q: %w", seedFile, err)
+		}
+		defer kp.Wipe()
+
+		return signNonce(kp, nonce)
+	}), nil
+}
+
+func nkeyPairFromSeedFile(seedFile string) (nkeys.KeyPair, error) {
+	contents, err := os.ReadFile(seedFile)
+	if err != nil {
+		return nil, fmt.Errorf("nats: %w", err)
+	}
+	defer wipeSlice(contents)
+
+	return nkeys.ParseDecoratedNKey(contents)
+}
+
+// userJWTAndSeed is nats.UserJWTAndSeed, but signs with signNonce so that
+// post-quantum NKey seeds are supported.
+func userJWTAndSeed(jwt, seed string) nats.Option {
+	return nats.UserJWT(
+		func() (string, error) { return jwt, nil },
+		func(nonce []byte) ([]byte, error) {
+			kp, err := nkeys.FromSeed([]byte(seed))
+			if err != nil {
+				return nil, fmt.Errorf("unable to extract key pair from seed: %w", err)
+			}
+			defer kp.Wipe()
+
+			return signNonce(kp, nonce)
+		},
+	)
 }
 
 // Just wipe slice with 'x', for clearing contents of creds or nkey seed file.

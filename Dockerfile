@@ -1,4 +1,4 @@
-FROM golang:1.25.2 AS build
+FROM golang:1.27.5 AS build
 
 ENV CGO_ENABLED=0
 ENV GOOS=linux
